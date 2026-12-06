@@ -24,6 +24,7 @@ export interface Api26NativeVideoPlayer {
   play(): Promise<void>;
   pause(): Promise<void>;
   seek(positionMs: number): void;
+  onSeekDone(listener: (positionMs: number) => void): void;
   release(): Promise<void>;
 }
 
@@ -89,7 +90,15 @@ export class HarmonyApi26NativeVideoPlayer implements Api26NativeVideoPlayer {
   }
 
   seek(positionMs: number): void {
-    this.player.seek(positionMs);
+    // SEEK_CLOSEST：seek 到最接近目标的帧（精确 seek）。
+    // 默认的 SEEK_PREV_SYNC 会回退到前一个关键帧——MP4 直链实测会回跳近 10 秒。
+    this.player.seek(positionMs, media.SeekMode.SEEK_CLOSEST);
+  }
+
+  onSeekDone(listener: (positionMs: number) => void): void {
+    this.player.on('seekDone', (positionMs: number): void => {
+      listener(positionMs);
+    });
   }
 
   release(): Promise<void> {
@@ -111,6 +120,9 @@ export class HarmonyApi26NativeVideoPlayerFactory implements Api26NativeVideoPla
  * 播放器每次 prepare 仅创建一个实例；release 会使尚未返回的 create 结果立即释放，
  * 避免页面离开后迟到的系统回调重新占用 surface。
  */
+/** seekDone 确认的兜底等待时长：事件缺失时超时放行，避免进度写回卡死。 */
+const SEEK_SETTLE_TIMEOUT_MS: number = 5000;
+
 export class Api26VideoPlayerAdapter implements VideoPlayerAdapter {
   private readonly surfaceId: string;
   private readonly factory: Api26NativeVideoPlayerFactory;
@@ -119,6 +131,8 @@ export class Api26VideoPlayerAdapter implements VideoPlayerAdapter {
   private operation: number = 0;
   private released: boolean = false;
   private pendingPrepareReject: ((error: Error) => void) | undefined = undefined;
+  private pendingSeekSettle: (() => void) | undefined = undefined;
+  private seekTimeoutId: number = -1;
 
   constructor(surfaceId: string, factory: Api26NativeVideoPlayerFactory = new HarmonyApi26NativeVideoPlayerFactory()) {
     this.surfaceId = surfaceId;
@@ -192,6 +206,9 @@ export class Api26VideoPlayerAdapter implements VideoPlayerAdapter {
           }
           this.onNativeError(currentOperation);
         });
+        player.onSeekDone((positionMs: number): void => {
+          this.onNativeSeekDone(currentOperation, positionMs);
+        });
         try {
           player.setSource(source.url);
         } catch (_error) {
@@ -227,17 +244,31 @@ export class Api26VideoPlayerAdapter implements VideoPlayerAdapter {
     if (this.nativePlayer === undefined || this.released) {
       return Promise.resolve();
     }
-    try {
-      this.nativePlayer.seek(positionMs);
-      return Promise.resolve();
-    } catch (_error) {
-      return Promise.reject(new Error('视频进度调整失败'));
-    }
+    // 连续 seek：先结清上一个挂起的 seek，旧写回会被新写回覆盖。
+    this.settlePendingSeek();
+    const player = this.nativePlayer;
+    // 等待 seekDone 确认实际到位后再 resolve：此前控制器会在 seek 尚未生效时
+    // 乐观写回目标位置，随后的真实 timeUpdate（仍停在旧位置）会把进度条顶回去。
+    return new Promise<void>((resolve: () => void, reject: (error: Error) => void): void => {
+      this.pendingSeekSettle = resolve;
+      this.seekTimeoutId = setTimeout((): void => {
+        this.settlePendingSeek();
+      }, SEEK_SETTLE_TIMEOUT_MS);
+      try {
+        player.seek(positionMs);
+      } catch (_error) {
+        this.clearSeekTimeout();
+        this.pendingSeekSettle = undefined;
+        reject(new Error('视频进度调整失败'));
+      }
+    });
   }
 
   release(): Promise<void> {
     const pendingReject = this.pendingPrepareReject;
     this.pendingPrepareReject = undefined;
+    // 结清挂起的 seek（控制器的 generation 门禁会丢弃迟到写回）。
+    this.settlePendingSeek();
     this.nextOperation();
     this.released = true;
     this.callbacks = undefined;
@@ -280,6 +311,28 @@ export class Api26VideoPlayerAdapter implements VideoPlayerAdapter {
   private onNativeTimeUpdate(operation: number, positionMs: number): void {
     if (this.isCurrent(operation) && Number.isSafeInteger(positionMs) && positionMs >= 0) {
       this.callbacks?.onPosition(positionMs);
+    }
+  }
+
+  private onNativeSeekDone(operation: number, _positionMs: number): void {
+    if (!this.isCurrent(operation) || this.pendingSeekSettle === undefined) {
+      return;
+    }
+    // seekDone 确认 seek 实际生效：放行挂起的进度写回。
+    this.settlePendingSeek();
+  }
+
+  private settlePendingSeek(): void {
+    this.clearSeekTimeout();
+    const settle = this.pendingSeekSettle;
+    this.pendingSeekSettle = undefined;
+    settle?.();
+  }
+
+  private clearSeekTimeout(): void {
+    if (this.seekTimeoutId >= 0) {
+      clearTimeout(this.seekTimeoutId);
+      this.seekTimeoutId = -1;
     }
   }
 

@@ -25,6 +25,7 @@ class FakeApi26NativeVideoPlayer implements Api26NativeVideoPlayer {
   private stateListener: Api26VideoPlayerStateListener | undefined = undefined;
   private timeListener: Api26VideoPlayerTimeListener | undefined = undefined;
   private errorListener: Api26VideoPlayerErrorListener | undefined = undefined;
+  private seekDoneListener: ((positionMs: number) => void) | undefined = undefined;
 
   setSource(url: string): void {
     this.source = url;
@@ -56,6 +57,10 @@ class FakeApi26NativeVideoPlayer implements Api26NativeVideoPlayer {
 
   onError(listener: Api26VideoPlayerErrorListener): void {
     this.errorListener = listener;
+  }
+
+  onSeekDone(listener: (positionMs: number) => void): void {
+    this.seekDoneListener = listener;
   }
 
   prepare(): Promise<void> {
@@ -93,6 +98,10 @@ class FakeApi26NativeVideoPlayer implements Api26NativeVideoPlayer {
 
   emitTime(positionMs: number): void {
     this.timeListener?.(positionMs);
+  }
+
+  emitSeekDone(positionMs: number): void {
+    this.seekDoneListener?.(positionMs);
   }
 }
 
@@ -191,6 +200,31 @@ export default function api26VideoPlayerAdapterTest(): void {
         expect(factory.createCalls).assertEqual(0);
         expect(isApi26VideoSurfaceId('fixture-surface-26')).assertTrue();
         expect(isApi26VideoSurfaceId('bad\nvalue')).assertFalse();
+        done();
+      });
+    });
+
+    it('settlesSeekOnlyAfterSeekDoneConfirmation', 0, (done: Function) => {
+      const factory = new FakeApi26NativeVideoPlayerFactory();
+      const adapter = new Api26VideoPlayerAdapter('fixture-surface-26', factory);
+      const ready: Array<number> = [];
+      const positions: Array<number> = [];
+      const completed: Array<boolean> = [];
+      const errors: Array<boolean> = [];
+      let settledCount: number = 0;
+
+      adapter.prepare(fixtureSource(), createCallbacks(ready, positions, completed, errors)).then((): Promise<void> => {
+        const seekCall: Promise<void> = adapter.seek(500);
+        seekCall.then((): void => {
+          settledCount += 1;
+        });
+        // seekDone 尚未触发：seek 必须保持挂起，避免乐观写回被真实进度覆盖。
+        expect(settledCount).assertEqual(0);
+        expect(factory.player.seekCalls).assertEqual(1);
+        factory.player.emitSeekDone(500);
+        return seekCall;
+      }).then((): void => {
+        expect(settledCount).assertEqual(1);
         done();
       });
     });

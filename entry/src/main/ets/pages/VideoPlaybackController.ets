@@ -142,7 +142,11 @@ export class VideoPlaybackController {
 
   seek(positionMs: number): void {
     const generation = this.playback.generation;
-    if (!this.active || this.playback.phase !== VideoPlaybackPhase.PLAYING) {
+    // 播放中、暂停、就绪均允许拖动进度（AVPlayer prepared 态即可 seek）；此前仅 PLAYING 放行，
+    // 导致暂停后点进度条毫无反应。
+    if (!this.active || (this.playback.phase !== VideoPlaybackPhase.PLAYING
+      && this.playback.phase !== VideoPlaybackPhase.PAUSED
+      && this.playback.phase !== VideoPlaybackPhase.READY)) {
       return;
     }
     this.player.seek(positionMs).then((): void => {
@@ -187,6 +191,8 @@ export class VideoPlaybackController {
         this.playback = markVideoReady(this.playback, generation, durationMs);
         if (this.playback.phase === VideoPlaybackPhase.READY) {
           this.notify('视频已就绪');
+          // 点进视频页即视为明确播放意图：就绪后自动起播，无需再点播放按钮。
+          this.play();
         }
       },
       onPosition: (positionMs: number): void => {

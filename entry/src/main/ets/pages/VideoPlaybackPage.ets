@@ -33,6 +33,11 @@ export struct VideoPlaybackPage {
   @State private surfaceReady: boolean = false;
   @State private controlsVisible: boolean = true;
   @State private landscapeFullScreen: boolean = false;
+  // 进度条本地交互位置：非空期间进度条显示该值，避免外部播放进度把滑块拽回（拖拽/点按跟手）。
+  @State private scrubPositionMs: number | undefined = undefined;
+  private pendingSeekTargetMs: number | undefined = undefined;
+  private lastCommittedSeekTargetMs: number = -1;
+  private lastCommittedSeekAtMs: number = 0;
   @StorageProp('statusBarHeight') private statusBarHeightVp: number = 0;
   private readonly surfaceController: XComponentController = new XComponentController();
   private controller: VideoPlaybackController | undefined = undefined;
@@ -52,7 +57,7 @@ export struct VideoPlaybackPage {
   aboutToDisappear(): void {
     this.appeared = false;
     this.clearControlsHideTimer();
-    this.restorePortraitDisplay();
+    this.restoreOrientationDisplay();
     this.releaseController();
   }
 
@@ -130,16 +135,16 @@ export struct VideoPlaybackPage {
               .onClick((): void => this.togglePlayback())
             if (this.viewState.playback.durationMs > 0) {
               Slider({
-                value: this.viewState.playback.positionMs,
+                value: this.scrubPositionMs ?? this.viewState.playback.positionMs,
                 min: 0,
                 max: this.viewState.playback.durationMs,
-                step: 1000
+                step: 100
               })
                 .id('video_playback_seek')
                 .layoutWeight(1)
                 .enabled(this.canSeek())
-                .onChange((value: number): void => this.controller?.seek(Math.floor(value)))
-              Text(`${this.formatDuration(this.viewState.playback.positionMs)} / ${this.formatDuration(this.viewState.playback.durationMs)}`)
+                .onChange((value: number, mode: SliderChangeMode): void => this.onSeekChanged(value, mode))
+              Text(`${this.formatDuration(this.scrubPositionMs ?? this.viewState.playback.positionMs)} / ${this.formatDuration(this.viewState.playback.durationMs)}`)
                 .id('video_playback_progress')
                 .fontSize($r('app.float.secondary_font_size'))
                 .fontColor(Color.White)
@@ -182,6 +187,29 @@ export struct VideoPlaybackPage {
       return;
     }
     this.controller?.play();
+  }
+
+  // 进度条交互：拖拽期间本地跟随手指位置（避免被外部进度更新拽回），
+  // 抬手或点按轨道时提交一次 seek，并保持显示目标位置直到 seek 写回，
+  // 修复“点进度条没反应/滑块回跳”的问题；任何交互都会重置控制条自动隐藏计时。
+  private onSeekChanged(value: number, mode: SliderChangeMode): void {
+    this.showControls();
+    const targetMs = Math.floor(value);
+    if (mode === SliderChangeMode.Begin || mode === SliderChangeMode.Moving) {
+      this.scrubPositionMs = targetMs;
+      return;
+    }
+    // Click/End 提交 seek：一次点按会连续收到 Click+End（同值同毫秒），
+    // 500ms 内同值去重，避免向播放器发出双重 seek（实测会干扰落点）。
+    const now = Date.now();
+    if (targetMs === this.lastCommittedSeekTargetMs && now - this.lastCommittedSeekAtMs < 500) {
+      return;
+    }
+    this.lastCommittedSeekTargetMs = targetMs;
+    this.lastCommittedSeekAtMs = now;
+    this.pendingSeekTargetMs = targetMs;
+    this.scrubPositionMs = targetMs;
+    this.controller?.seek(targetMs);
   }
 
   private toggleControls(): void {
@@ -228,31 +256,37 @@ export struct VideoPlaybackPage {
     if (mainWindow === undefined) {
       return;
     }
-    const orientation = enabled ? window.Orientation.LANDSCAPE : window.Orientation.PORTRAIT;
-    mainWindow.setPreferredOrientation(orientation)
+    // 状态立即更新（按钮图标即时切换），并作为“是否真的改过方向”的恢复依据。
+    this.landscapeFullScreen = enabled;
+    // 退出横屏全屏时恢复 UNSPECIFIED（由系统决定/跟随自动旋转），不再锁死 PORTRAIT。
+    mainWindow.setPreferredOrientation(enabled ? window.Orientation.LANDSCAPE : window.Orientation.UNSPECIFIED)
       .then((): Promise<void> => mainWindow.setWindowSystemBarEnable(
         enabled ? [] : ['status', 'navigation']))
-      .then((): void => {
-        this.landscapeFullScreen = enabled;
-      })
       .catch((_error: Object): void => {
       });
   }
 
-  private restorePortraitDisplay(): void {
-    this.applyLandscapeFullScreen(false);
+  // 离开视频页时仅当确实进入过横屏全屏才恢复方向与系统栏；
+  // 全程 fire-and-forget，不阻塞页面退出，也不会像旧 PORTRAIT 那样把整个应用锁成竖屏。
+  private restoreOrientationDisplay(): void {
+    if (!this.landscapeFullScreen) {
+      return;
+    }
+    this.landscapeFullScreen = false;
+    const mainWindow = getAbilityContext()?.windowStage?.getMainWindowSync();
+    if (mainWindow === undefined) {
+      return;
+    }
+    mainWindow.setPreferredOrientation(window.Orientation.UNSPECIFIED)
+      .then((): Promise<void> => mainWindow.setWindowSystemBarEnable(['status', 'navigation']))
+      .catch((_error: Object): void => {
+      });
   }
 
   private closePlayer(): void {
-    const mainWindow = getAbilityContext()?.windowStage?.getMainWindowSync();
-    if (mainWindow === undefined) {
-      this.onBack();
-      return;
-    }
-    mainWindow.setPreferredOrientation(window.Orientation.PORTRAIT)
-      .then((): Promise<void> => mainWindow.setWindowSystemBarEnable(['status', 'navigation']))
-      .then((): void => this.onBack())
-      .catch((_error: Object): void => this.onBack());
+    // 立即退出页面；方向与系统栏恢复由 aboutToDisappear 异步处理。
+    // 不再串在窗口 API promise 链后，避免 promise 卡住导致关闭按钮失效。
+    this.onBack();
   }
 
   private onSurfaceReady(): void {
@@ -280,6 +314,11 @@ export struct VideoPlaybackPage {
     this.controller = new VideoPlaybackController(sourceResolver, player, (state: VideoPlaybackPageViewState): void => {
       const previousPhase = this.viewState.playback.phase;
       this.viewState = state;
+      // seek 提交完成（控制器已写回目标位置）：释放进度条本地状态，恢复跟随真实播放进度。
+      if (this.pendingSeekTargetMs !== undefined && state.playback.positionMs === this.pendingSeekTargetMs) {
+        this.pendingSeekTargetMs = undefined;
+        this.scrubPositionMs = undefined;
+      }
       if (state.playback.phase === VideoPlaybackPhase.PLAYING) {
         if (previousPhase !== VideoPlaybackPhase.PLAYING) {
           this.scheduleControlsHide();
@@ -318,7 +357,9 @@ export struct VideoPlaybackPage {
   }
 
   private canSeek(): boolean {
-    return this.viewState.playback.phase === VideoPlaybackPhase.PLAYING;
+    return this.viewState.playback.phase === VideoPlaybackPhase.PLAYING ||
+      this.viewState.playback.phase === VideoPlaybackPhase.PAUSED ||
+      this.viewState.playback.phase === VideoPlaybackPhase.READY;
   }
 
   private showPlaybackMessage(): boolean {
